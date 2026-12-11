@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LAS QC & Petrophysics → LAS 2.0</title>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<style>body{margin:0;background:#f4f5f7}@media (prefers-color-scheme:dark){body{background:#0f1218}}</style>
+</head>
+<body>
+<div id="root"><p style="font-family:sans-serif;padding:20px">Loading… (internet is needed the first time to fetch React)</p></div>
+
+<script type="text/babel">
+const { useState, useMemo, useEffect } = React;
+
+/* =====================================================================
+   LAS QC + petrophysics workbench
+   LAS in -> unit normalise -> QC/clean -> Vsh, PHIT/PHIE, Archie Sw, Vp, Vs, Rho -> LAS 2.0 out
+   ===================================================================== */
+
+/* ------------------------- helpers ------------------------- */
+const isF = Number.isFinite;
+const num = (v) => { if (v === "" || v === null || v === undefined) return NaN; const x = parseFloat(v); return isF(x) ? x : NaN; };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+function sortedFinite(arr) { const t = []; for (let i = 0; i < arr.length; i++) if (isF(arr[i])) t.push(arr[i]); t.sort((a, b) => a - b); return t; }
+function pctS(s, p) { if (!s.length) return NaN; const k = ((s.length - 1) * p) / 100, f = Math.floor(k), c = Math.ceil(k); return s[f] + (s[c] - s[f]) * (k - f); }
+const median = (arr) => pctS(sortedFinite(arr), 50);
+function summary(arr) {
+  const s = sortedFinite(arr); if (!s.length) return { n: 0 };
+  let sum = 0; for (const v of s) sum += v;
+  return { n: s.length, min: s[0], max: s[s.length - 1], mean: sum / s.length, p5: pctS(s, 5), p95: pctS(s, 95) };
+}
+const f3 = (x, d = 3) => (isF(x) ? (Math.abs(x) >= 1000 ? x.toFixed(0) : x.toFixed(d)) : "–");
+function lowerBound(a, x) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; }
+function niceStep(raw) { const mag = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / mag; return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * mag; }
+
+/* ------------------------- constants ------------------------- */
+const ROLES = [
+  { k: "GR", label: "Gamma ray" }, { k: "RT", label: "Deep resistivity" }, { k: "RHOB", label: "Bulk density" },
+  { k: "NPHI", label: "Neutron porosity" }, { k: "DT", label: "Compressional slowness (DTC)" }, { k: "DTS", label: "Shear slowness (DTS)" },
+  { k: "CALI", label: "Caliper" }, { k: "BS", label: "Bit size" }, { k: "DRHO", label: "Density correction" }, { k: "PEF", label: "Photoelectric (PEF)" },
+];
+const ROLE_KEYS = ROLES.map((r) => r.k);
+const ALIAS = {
+  GR: ["GR", "GRC", "GR_EDTC", "GRD", "GRS", "GR1", "SGR", "CGR", "GAMM", "GAMMA", "GRR", "GRM"],
+  RT: ["RT", "ILD", "LLD", "RD", "RLLD", "RILD", "AT90", "AHT90", "AO90", "RDEP", "RESD", "HDRS", "LLDC", "RLA5", "RT90", "M2R9", "ATRT", "RTAO"],
+  RHOB: ["RHOB", "RHOZ", "ZDEN", "DEN", "DENS", "RHOC", "RHO"],
+  NPHI: ["NPHI", "NPOR", "TNPH", "NPHI_LS", "NPHI_SS", "CNL", "CNPOR", "PHIN", "NPHL", "NEU", "HTNP", "NPL"],
+  DT: ["DT", "DTC", "DTCO", "DTCO3", "AC", "DT24", "DTP", "DTCOMP", "DT4P", "DTL", "DTLN", "SONIC"],
+  DTS: ["DTS", "DTSM", "DTSH", "DTSC", "DT4S", "DTST"],
+  CALI: ["CALI", "CAL", "CALS", "HCAL", "C1", "CAL1", "DCAL", "CALX", "CALY"],
+  BS: ["BS", "BIT", "BITSIZE", "BSZ"],
+  DRHO: ["DRHO", "DRH", "HDRA", "ZCOR", "DRHB", "DCOR"],
+  PEF: ["PEF", "PE", "PEFZ", "PEFA", "PEFC"],
+};
+const LIMITS = { GR: [0, 500], RHOB: [1.0, 3.3], NPHI: [-0.05, 1.0], DT: [30, 250], DTS: [50, 500], RT: [0.01, 100000], CALI: [2, 40], BS: [2, 40], DRHO: [-1, 1], PEF: [0, 20] };
+const STD_UNIT = { GR: "GAPI", RHOB: "G/C3", NPHI: "V/V", DT: "US/F", DTS: "US/F", RT: "OHMM", CALI: "IN", BS: "IN", DRHO: "G/C3", PEF: "B/E" };
+const LITH = { SS: { rho: 2.65, dt: 55.5 }, LS: { rho: 2.71, dt: 47.5 }, DOL: { rho: 2.87, dt: 43.5 } };
+const GC = { SS: [0, 0.80416, -0.85588], SH: [0, 0.76969, -0.86735], LS: [-0.05508, 1.01677, -1.03049], DOL: [0, 0.58321, -0.07775] }; // Greenberg-Castagna, km/s
+const gcVs = (l, vp) => Math.max(0.05, GC[l][0] * vp * vp + GC[l][1] * vp + GC[l][2]);
+const VSH_LABEL = { lin: "linear IGR", larT: "Larionov (Tertiary)", larO: "Larionov (older rocks)", clav: "Clavier", stei: "Steiber" };
+const PHI_LABEL = { d: "density", nd: "neutron-density average", rms: "neutron-density RMS (gas-corrected)", s: "sonic (Wyllie)" };
+const FLAG_DEFS = [
+  { bit: 1, ch: "R", name: "out of range", color: "#dc2626" }, { bit: 2, ch: "S", name: "spike", color: "#f59e0b" },
+  { bit: 4, ch: "F", name: "flat-line", color: "#9333ea" }, { bit: 8, ch: "H", name: "washout / bad hole", color: "#2563eb" },
+  { bit: 16, ch: "D", name: "|DRHO| high", color: "#0d9488" },
+];
+const QC_KEYS = ["nullRange", "despike", "spikeHalf", "spikeSig", "nullFlat", "flatN", "fillGap", "bitSize", "washout", "drhoMax", "nullHole"];
+const DEFAULT_P = {
+  nullRange: true, despike: true, spikeHalf: "5", spikeSig: "5", nullFlat: true, flatN: "15", fillGap: "3", bitSize: "", washout: "1.5", drhoMax: "0.15", nullHole: true,
+  grClean: "", grShale: "", vshMethod: "lin",
+  lith: "SS", rhoMa: "2.65", rhoFl: "1.0", dtMa: "55.5", dtFl: "189", cp: "1", nShift: "0", phiMethod: "nd", phiMax: "0.45", shaleCorr: true, phiSh: "",
+  a: "1", m: "2", n: "2", rw: "0.05", rwT: "25", rwTemp: false, tSurf: "20", tGrad: "30", shaleOverride: false, shaleCut: "0.5",
+  useDts: true, vsMethod: "gc", gardner: true,
+};
+const KEY = "lasqc:params";
+function loadParams() { try { const s = localStorage.getItem(KEY); if (s) return { ...DEFAULT_P, ...JSON.parse(s) }; } catch (e) {} return { ...DEFAULT_P }; }
+
+/* ------------------------- LAS parser (1.2 / 2.0, basic 3.0) ------------------------- */
+function parseHeaderLine(line) {
+  const dot = line.indexOf("."); if (dot < 0) return null;
+  const mnem = line.slice(0, dot).trim();
+  const m = line.slice(dot + 1).match(/^(\S*)(.*)$/);
+  const unit = m[1], rem = m[2], ci = rem.lastIndexOf(":");
+  return { mnem, unit, value: (ci < 0 ? rem : rem.slice(0, ci)).trim(), descr: ci < 0 ? "" : rem.slice(ci + 1).trim() };
+}
+function sectionOf(name) {
+  const u = name.toUpperCase();
+  if (u.startsWith("V")) return "V"; if (u.startsWith("W")) return "W";
+  if (u.startsWith("C") || u.includes("DEFINITION")) return "C";
+  if (u.startsWith("P") || u.includes("PARAM")) return "P";
+  if (u.startsWith("O")) return "O";
+  if (u.startsWith("A") || u.includes("DATA")) return "A";
+  return "X";
+}
+function parseLAS(text) {
+  const las = { version: "2.0", wrap: false, well: {}, curves: [], params: [], other: [], warnings: [] };
+  let sec = "", dataLines = [];
+  for (const raw of text.replace(/\r/g, "").split("\n")) {
+    const line = raw.trim(); if (!line || line[0] === "#") continue;
+    if (line[0] === "~") { sec = sectionOf(line.slice(1).trim()); continue; }
+    if (sec === "A") { dataLines.push(line); continue; }
+    if (sec === "O") { las.other.push(line); continue; }
+    const h = parseHeaderLine(line); if (!h) continue;
+    if (sec === "V") { if (h.mnem.toUpperCase() === "VERS") las.version = h.value; if (h.mnem.toUpperCase() === "WRAP") las.wrap = /YES/i.test(h.value); }
+    else if (sec === "W") las.well[h.mnem.toUpperCase()] = h;
+    else if (sec === "C") { let mn = h.mnem, c = 2; while (las.curves.some((x) => x.mnem === mn)) mn = h.mnem + "_" + c++; las.curves.push({ mnem: mn, unit: h.unit, descr: h.descr, data: null }); }
+    else if (sec === "P") las.params.push(h);
+  }
+  if (!las.curves.length) throw new Error("No ~Curve information section found – is this a LAS file?");
+  if (!dataLines.length) throw new Error("No ~ASCII data section found.");
+  if (parseFloat(las.version) >= 3) las.warnings.push("LAS 3.0 detected – only a simple single data section is read.");
+  const tok = dataLines.join(" ").trim().split(/\s+/), nc = las.curves.length, nr = Math.floor(tok.length / nc);
+  if (tok.length % nc) las.warnings.push(`Data token count (${tok.length}) is not a multiple of the curve count (${nc}) – last partial row ignored.`);
+  const nullV = parseFloat(las.well.NULL ? las.well.NULL.value : "-999.25");
+  const NS = [nullV, -999.25, -999, -9999];
+  las.curves.forEach((c) => { c.data = new Float64Array(nr); });
+  for (let r = 0; r < nr; r++) for (let k = 0; k < nc; k++) {
+    const v = parseFloat(tok[r * nc + k]);
+    las.curves[k].data[r] = !isF(v) || NS.includes(v) ? NaN : v;
+  }
+  return las;
+}
+function autoMap(curves) {
+  const map = {}, used = new Set();
+  const norm = curves.map((c) => c.mnem.toUpperCase().replace(/_\d+$/, ""));
+  ROLE_KEYS.forEach((k) => { for (const al of ALIAS[k]) { const i = norm.findIndex((m, j) => j > 0 && !used.has(j) && m === al); if (i > 0) { map[k] = i; used.add(i); break; } } });
+  ROLE_KEYS.forEach((k) => { if (map[k] != null) return; for (const al of ALIAS[k]) { if (al.length < 3) continue; const i = norm.findIndex((m, j) => j > 0 && !used.has(j) && m.startsWith(al + "_")); if (i > 0) { map[k] = i; used.add(i); break; } } });
+  return map;
+}
+
+/* ------------------------- normalise units ------------------------- */
+function normalise(las, map) {
+  const notes = [], dc = las.curves[0], n0 = dc.data.length;
+  const dU = (dc.unit || "M").toUpperCase(), isFt = /^F/.test(dU);
+  if (!/DEP|MD|TVD/i.test(dc.mnem)) notes.push(`First curve "${dc.mnem}" is treated as depth.`);
+  const order = Array.from({ length: n0 }, (_, i) => i);
+  if (n0 > 1 && dc.data[0] > dc.data[n0 - 1]) { order.reverse(); notes.push("Depth was decreasing – reordered to increasing."); }
+  const keep = []; let last = -Infinity;
+  for (const i of order) { const d = dc.data[i]; if (isF(d) && d > last) { keep.push(i); last = d; } }
+  const removed = n0 - keep.length;
+  if (removed) notes.push(`${removed} sample(s) with duplicate / non-increasing / null depth were removed.`);
+  const n = keep.length, depth = new Float64Array(n);
+  for (let j = 0; j < n; j++) depth[j] = dc.data[keep[j]];
+  const depthM = isFt ? depth.map((d) => d * 0.3048) : depth;
+  const diffs = []; for (let j = 1; j < n; j++) diffs.push(depth[j] - depth[j - 1]);
+  const step = median(diffs); let irregular = 0; for (const d of diffs) if (Math.abs(d - step) > 0.05 * step) irregular++;
+  const curves = {}, src = {};
+  ROLE_KEYS.forEach((k) => {
+    const ci = map[k]; if (ci == null || ci < 1 || !las.curves[ci]) return;
+    const c = las.curves[ci], a = new Float64Array(n);
+    for (let j = 0; j < n; j++) a[j] = c.data[keep[j]];
+    const unit = (c.unit || "").toUpperCase(), med = median(a); let f = 1, why = "";
+    if (k === "RHOB" && med > 100) { f = 0.001; why = "kg/m³ → g/cc"; }
+    else if (k === "DRHO" && pctS(sortedFinite(a.map(Math.abs)), 99) > 2) { f = 0.001; why = "kg/m³ → g/cc"; }
+    else if (k === "NPHI" && (/%|PU|PERC/.test(unit) || med > 1.5)) { f = 0.01; why = "% → v/v"; }
+    else if ((k === "DT" || k === "DTS") && (/\/M(ETER|ETRE)?$/.test(unit) || (k === "DT" && med > 220))) { f = 1 / 3.28084; why = "µs/m → µs/ft"; }
+    else if ((k === "CALI" || k === "BS") && med > 40) { f = 1 / 25.4; why = "mm → in"; }
+    if (k === "RT" && /MMHO|MS\/M/.test(unit)) { for (let j = 0; j < n; j++) a[j] = a[j] > 0 ? 1000 / a[j] : NaN; why = "conductivity → resistivity"; }
+    else if (f !== 1) for (let j = 0; j < n; j++) a[j] *= f;
+    if (why) notes.push(`${k} (${c.mnem}): ${why}`);
+    curves[k] = a; src[k] = c.mnem;
+  });
+  return { depth, depthM, isFt, dU, curves, src, notes, removed, step, irregular, n };
+}
+
+/* ------------------------- QC ------------------------- */
+function hampel(arr, half, nsig, useLog) {
+  const n = arr.length, flag = new Uint8Array(n), med = new Float64Array(n).fill(NaN), x = new Float64Array(n);
+  for (let i = 0; i < n; i++) x[i] = isF(arr[i]) && (!useLog || arr[i] > 0) ? (useLog ? Math.log10(arr[i]) : arr[i]) : NaN;
+  const w = [], dev = [];
+  for (let i = 0; i < n; i++) {
+    if (!isF(x[i])) continue;
+    w.length = 0;
+    for (let j = Math.max(0, i - half); j <= Math.min(n - 1, i + half); j++) if (isF(x[j])) w.push(x[j]);
+    if (w.length < half + 1) continue;
+    w.sort((a, b) => a - b);
+    const m = w[w.length >> 1]; dev.length = 0;
+    for (const t of w) dev.push(Math.abs(t - m));
+    dev.sort((a, b) => a - b);
+    const sc = Math.max(1.4826 * dev[dev.length >> 1], useLog ? 0.01 : 0.01 * Math.abs(m), 1e-6);
+    if (Math.abs(x[i] - m) > nsig * sc) { flag[i] = 1; med[i] = useLog ? Math.pow(10, m) : m; }
+  }
+  return { flag, med };
+}
+function flatRuns(arr, minLen) {
+  const n = arr.length, f = new Uint8Array(n); let i = 0;
+  while (i < n) { if (!isF(arr[i])) { i++; continue; } let j = i + 1; while (j < n && arr[j] === arr[i]) j++; if (j - i >= minLen) for (let k = i; k < j; k++) f[k] = 1; i = j; }
+  return f;
+}
+function fillGaps(a, maxGap) {
+  const n = a.length; let filled = 0, i = 0;
+  while (i < n) {
+    if (isF(a[i])) { i++; continue; }
+    let j = i; while (j < n && !isF(a[j])) j++;
+    const g = j - i;
+    if (i > 0 && j < n && g <= maxGap) for (let k = i; k < j; k++) { a[k] = a[i - 1] + ((a[j] - a[i - 1]) * (k - i + 1)) / (g + 1); filled++; }
+    i = j;
+  }
+  return filled;
+}
+function runQC(norm, p) {
+  const n = norm.n, clean = {}, flags = {}, report = [], agg = new Uint8Array(n);
+  const hole = new Uint8Array(n), drho = new Uint8Array(n);
+  const cal = norm.curves.CALI, bsA = norm.curves.BS, bsC = num(p.bitSize), thr = num(p.washout);
+  if (cal) for (let i = 0; i < n; i++) { const bs = bsA && isF(bsA[i]) ? bsA[i] : bsC; if (isF(cal[i]) && isF(bs) && isF(thr) && cal[i] - bs > thr) hole[i] = 1; }
+  const dr = norm.curves.DRHO, dmax = num(p.drhoMax);
+  if (dr) for (let i = 0; i < n; i++) if (isF(dr[i]) && isF(dmax) && Math.abs(dr[i]) > dmax) drho[i] = 1;
+  const half = Math.max(2, Math.round(num(p.spikeHalf)) || 5), sig = num(p.spikeSig) || 5, flatN = Math.max(3, Math.round(num(p.flatN)) || 15), gap = Math.round(num(p.fillGap)) || 0;
+  Object.keys(norm.curves).forEach((k) => {
+    const raw = norm.curves[k], [lo, hi] = LIMITS[k], out = Float64Array.from(raw), f = new Uint8Array(n);
+    let nulls = 0, nRange = 0, nSpike = 0, nFlat = 0, nHole = 0, h = null;
+    for (let i = 0; i < n; i++) { if (!isF(out[i])) { nulls++; continue; } if (out[i] < lo || out[i] > hi) { f[i] |= 1; nRange++; } }
+    if (k !== "BS") {
+      const test = Float64Array.from(out); for (let i = 0; i < n; i++) if (f[i] & 1) test[i] = NaN;
+      h = hampel(test, half, sig, k === "RT");
+      const fl = flatRuns(test, flatN);
+      for (let i = 0; i < n; i++) { if (h.flag[i]) { f[i] |= 2; nSpike++; } if (fl[i]) { f[i] |= 4; nFlat++; } }
+    }
+    for (let i = 0; i < n; i++) {
+      if (f[i] & 1) { if (p.nullRange) out[i] = NaN; }
+      else if (f[i] & 2) { if (p.despike) out[i] = h.med[i]; }
+      if (f[i] & 4 && p.nullFlat) out[i] = NaN;
+      if ((k === "RHOB" || k === "PEF") && (hole[i] || drho[i])) { f[i] |= (hole[i] ? 8 : 0) | (drho[i] ? 16 : 0); if (k === "RHOB") nHole++; if (p.nullHole) out[i] = NaN; }
+    }
+    const filled = gap > 0 ? fillGaps(out, gap) : 0;
+    clean[k] = out; flags[k] = f;
+    for (let i = 0; i < n; i++) agg[i] |= f[i];
+    report.push({ key: k, mnem: norm.src[k], n: n - nulls, nulls, nullPct: (100 * nulls) / n, nRange, nSpike, nFlat, nHole, filled, st: summary(out) });
+  });
+  for (let i = 0; i < n; i++) agg[i] |= (hole[i] ? 8 : 0) | (drho[i] ? 16 : 0);
+  let nh = 0, nd = 0; for (let i = 0; i < n; i++) { nh += hole[i]; nd += drho[i]; }
+  return { clean, flags, agg, report, nHole: nh, nDrho: nd };
+}
+
+/* ------------------------- petrophysics ------------------------- */
+function vshFn(m, x) {
+  switch (m) {
+    case "larT": return 0.083 * (Math.pow(2, 3.7 * x) - 1);
+    case "larO": return 0.33 * (Math.pow(2, 2 * x) - 1);
+    case "clav": return 1.7 - Math.sqrt(3.38 - Math.pow(x + 0.7, 2));
+    case "stei": return x / (3 - 2 * x);
+    default: return x;
+  }
+}
+function interpret(c, depthM, p) {
+  const n = depthM.length, warn = [], mk = () => new Float64Array(n).fill(NaN);
+  const o = { VSH: mk(), PHID: mk(), PHIN: mk(), PHIT: mk(), PHIE: mk(), SW: mk(), VP: mk(), VS: mk(), RHO: mk() }, used = {};
+  /* Vshale */
+  if (c.GR) {
+    const s = sortedFinite(c.GR); let g0 = num(p.grClean), g1 = num(p.grShale);
+    if (!isF(g0)) g0 = pctS(s, 5); if (!isF(g1)) g1 = pctS(s, 95);
+    used.g0 = g0; used.g1 = g1;
+    if (!(g1 > g0)) warn.push("GR shale line must be higher than the clean line.");
+    else for (let i = 0; i < n; i++) if (isF(c.GR[i])) o.VSH[i] = clamp(vshFn(p.vshMethod, clamp((c.GR[i] - g0) / (g1 - g0), 0, 1)), 0, 1);
+  } else warn.push("No GR mapped – Vshale cannot be computed.");
+  /* Porosity */
+  const rhoMa = num(p.rhoMa), rhoFl = num(p.rhoFl), dtMa = num(p.dtMa), dtFl = num(p.dtFl), cp = num(p.cp) || 1, shift = num(p.nShift) || 0, phiMax = num(p.phiMax) || 0.45;
+  const need = { d: ["RHOB"], nd: ["RHOB", "NPHI"], rms: ["RHOB", "NPHI"], s: ["DT"] }[p.phiMethod] || [];
+  const miss = need.filter((k) => !c[k]); if (miss.length) warn.push(`Porosity method "${PHI_LABEL[p.phiMethod]}" needs ${miss.join(", ")} – not mapped.`);
+  for (let i = 0; i < n; i++) {
+    const rb = c.RHOB ? c.RHOB[i] : NaN, nb = c.NPHI ? c.NPHI[i] + shift : NaN, dt = c.DT ? c.DT[i] : NaN;
+    const pd = isF(rb) ? (rhoMa - rb) / (rhoMa - rhoFl) : NaN, pn = nb, ps = isF(dt) ? (dt - dtMa) / (dtFl - dtMa) / cp : NaN;
+    o.PHID[i] = pd; o.PHIN[i] = pn; let t = NaN;
+    if (p.phiMethod === "d") t = pd;
+    else if (p.phiMethod === "nd") { if (isF(pd) && isF(pn)) t = (pd + pn) / 2; }
+    else if (p.phiMethod === "rms") { if (isF(pd) && isF(pn)) t = Math.sqrt((Math.pow(Math.max(pd, 0), 2) + Math.pow(Math.max(pn, 0), 2)) / 2); }
+    else t = ps;
+    o.PHIT[i] = isF(t) ? clamp(t, 0, phiMax) : NaN;
+  }
+  let phiSh = num(p.phiSh); used.phiShAuto = false;
+  if (!isF(phiSh)) { const t = []; for (let i = 0; i < n; i++) if (o.VSH[i] >= 0.9 && isF(o.PHIT[i])) t.push(o.PHIT[i]); phiSh = t.length > 20 ? median(t) : 0; used.phiShAuto = true; }
+  used.phiSh = phiSh;
+  for (let i = 0; i < n; i++) { const t = o.PHIT[i]; if (!isF(t)) continue; o.PHIE[i] = p.shaleCorr && isF(o.VSH[i]) ? clamp(t - o.VSH[i] * phiSh, 0, phiMax) : t; }
+  /* Archie Sw */
+  const a = num(p.a), m = num(p.m), nn = num(p.n), rw0 = num(p.rw), t0 = num(p.rwT), ts = num(p.tSurf), tg = num(p.tGrad), cut = num(p.shaleCut);
+  const rwAt = (d) => (p.rwTemp ? (rw0 * (t0 + 21.5)) / (ts + (tg * d) / 1000 + 21.5) : rw0);
+  used.rwTop = rwAt(depthM[0]); used.rwBase = rwAt(depthM[n - 1]);
+  if (!(a > 0 && m > 0 && nn > 0 && rw0 > 0)) warn.push("Archie a, m, n and Rw must be positive numbers.");
+  else if (!c.RT) warn.push("No deep resistivity mapped – Sw cannot be computed.");
+  else for (let i = 0; i < n; i++) {
+    const phi = o.PHIE[i], rt = c.RT[i]; if (!isF(phi) || !isF(rt) || rt <= 0) continue;
+    let sw = phi <= 0.001 ? 1 : Math.pow((a * rwAt(depthM[i])) / (Math.pow(phi, m) * rt), 1 / nn);
+    if (p.shaleOverride && o.VSH[i] > cut) sw = 1;
+    o.SW[i] = clamp(sw, 0, 1);
+  }
+  /* Vp, Vs, Rho */
+  let meas = 0, est = 0, gard = 0, bad = 0;
+  if (!c.DT) warn.push("No DT mapped – Vp/Vs cannot be computed (Rho still comes from RHOB).");
+  for (let i = 0; i < n; i++) {
+    if (c.DT && isF(c.DT[i]) && c.DT[i] > 0) o.VP[i] = 304800 / c.DT[i];
+    const vp = o.VP[i]; let vs = NaN;
+    if (p.useDts && c.DTS && isF(c.DTS[i]) && c.DTS[i] > 0) { vs = 304800 / c.DTS[i]; meas++; }
+    else if (isF(vp)) {
+      const vpk = vp / 1000;
+      if (p.vsMethod === "gc" && isF(o.VSH[i])) { const x = o.VSH[i], vl = gcVs(p.lith, vpk), vsh = gcVs("SH", vpk); vs = (1000 * ((1 - x) * vl + x * vsh + 1 / ((1 - x) / vl + x / vsh))) / 2; }
+      else vs = (1000 * (vpk - 1.36)) / 1.16;
+      est++;
+    }
+    o.VS[i] = vs > 0 ? vs : NaN;
+    if (c.RHOB && isF(c.RHOB[i])) o.RHO[i] = c.RHOB[i];
+    else if (p.gardner && isF(vp)) { o.RHO[i] = 0.31 * Math.pow(vp, 0.25); gard++; }
+    if (isF(o.VP[i]) && isF(o.VS[i])) { const r = o.VP[i] / o.VS[i]; if (r < 1.3 || r > 3.5) bad++; }
+  }
+  return { ...o, used, warn, meas, est, gard, bad };
+}
+
+/* ------------------------- LAS 2.0 writer ------------------------- */
+function buildLAS(las, norm, qc, res, p, ex, fname) {
+  const NUL = "-999.25", vf = ex.vUnit === "KM/S" ? 0.001 : ex.vUnit === "F/S" ? 3.28084 : 1, vdec = ex.vUnit === "KM/S" ? 4 : 1;
+  const sc = (a) => (vf === 1 ? a : a.map((v) => v * vf));
+  const cols = [], add = (on, mnem, unit, descr, dec, arr) => { if (on) cols.push({ mnem, unit, descr, dec, arr }); };
+  add(ex.VSH, "VSH", "V/V", `Shale volume, ${VSH_LABEL[p.vshMethod]} from GR`, 4, res.VSH);
+  add(ex.PHIT, "PHIT", "V/V", `Total porosity, ${PHI_LABEL[p.phiMethod]}`, 4, res.PHIT);
+  add(ex.PHIE, "PHIE", "V/V", `Effective porosity${p.shaleCorr ? ", shale corrected" : ""}`, 4, res.PHIE);
+  add(ex.SW, "SW", "V/V", "Water saturation, Archie (PHIE, Rt)", 4, res.SW);
+  add(ex.VP, "VP", ex.vUnit, "P-wave velocity from DT", vdec, sc(res.VP));
+  add(ex.VS, "VS", ex.vUnit, "S-wave velocity (measured DTS or estimated)", vdec, sc(res.VS));
+  add(ex.RHO, "RHO", "G/C3", "Bulk density (QC'd RHOB, Gardner-filled if enabled)", 4, res.RHO);
+  if (!cols.length) throw new Error("Select at least one output curve.");
+  const dataCols = cols.length;
+  if (ex.IN) [["GR", "GAPI"], ["RHOB", "G/C3"], ["NPHI", "V/V"], ["DT", "US/F"], ["DTS", "US/F"], ["RT", "OHMM"]].forEach(([k, u]) => { if (qc.clean[k]) add(true, k, u, `${k} after QC`, k === "RT" ? 3 : k === "GR" ? 2 : 4, qc.clean[k]); });
+  const n = norm.n; let i0 = 0, i1 = n - 1;
+  if (ex.trim) {
+    const any = (i) => { for (let c = 0; c < dataCols; c++) if (isF(cols[c].arr[i])) return true; return false; };
+    while (i0 < n && !any(i0)) i0++; while (i1 > i0 && !any(i1)) i1--;
+    if (i0 >= n) throw new Error("All selected curves are null – nothing to export.");
+  }
+  if (ex.QC) add(true, "QCFLAG", "", "QC bitmask: 1 range, 2 spike, 4 flat, 8 washout, 16 DRHO", 0, Float64Array.from(qc.agg));
+  const du = norm.isFt ? "F" : "M", d0 = norm.depth[i0], d1 = norm.depth[i1];
+  let uniform = true; const st = i1 > i0 ? (d1 - d0) / (i1 - i0) : 0;
+  for (let i = i0 + 1; i <= i1; i++) if (Math.abs(norm.depth[i] - norm.depth[i - 1] - st) > 0.01 * st) { uniform = false; break; }
+  const L = (mn, un, val, ds) => ` ${mn.padEnd(8)}.${un.padEnd(Math.max(8, un.length + 1))}${String(val).padEnd(28)} : ${ds}`;
+  const W = las.well, wv = (k, d = "") => (W[k] ? W[k].value : d), today = new Date().toISOString().slice(0, 10), u = res.used;
+  const out = ["~VERSION INFORMATION", " VERS.                          2.0 : CWLS LOG ASCII STANDARD - VERSION 2.0", " WRAP.                          NO  : ONE LINE PER DEPTH STEP",
+    `# Generated by LAS QC & Petrophysics workbench on ${today}`, `# Source file: ${fname}`, "~WELL INFORMATION",
+    L("STRT", du, d0.toFixed(4), "START DEPTH"), L("STOP", du, d1.toFixed(4), "STOP DEPTH"), L("STEP", du, (uniform ? st : 0).toFixed(4), "STEP (0 = irregular)"), L("NULL", "", NUL, "NULL VALUE"),
+    L("COMP", "", wv("COMP"), "COMPANY"), L("WELL", "", wv("WELL", "UNKNOWN"), "WELL"), L("FLD", "", wv("FLD"), "FIELD"), L("LOC", "", wv("LOC"), "LOCATION")];
+  ["CNTY", "STAT", "CTRY", "PROV"].forEach((k) => { if (W[k]) out.push(L(k, "", wv(k), W[k].descr || k)); });
+  out.push(L("SRVC", "", wv("SRVC"), "SERVICE COMPANY"), L("DATE", "", wv("DATE", today), "DATE"), L("UWI", "", wv("UWI", wv("API")), "UNIQUE WELL ID"));
+  out.push("~CURVE INFORMATION", L("DEPT", du, "", "1  DEPTH"));
+  cols.forEach((c, i) => out.push(L(c.mnem, c.unit, "", `${i + 2}  ${c.descr}`)));
+  out.push("~PARAMETER INFORMATION");
+  const P = (m, un, v, d) => out.push(L(m, un, v, d));
+  P("VSHMTH", "", VSH_LABEL[p.vshMethod], "Vshale method"); P("GRCLN", "GAPI", f3(u.g0, 2), "GR clean-sand line"); P("GRSHL", "GAPI", f3(u.g1, 2), "GR shale line");
+  P("PHIMTH", "", PHI_LABEL[p.phiMethod], "Porosity method"); P("RHOMA", "G/C3", p.rhoMa, "Matrix density"); P("RHOFL", "G/C3", p.rhoFl, "Fluid density");
+  P("DTMA", "US/F", p.dtMa, "Matrix slowness"); P("DTFL", "US/F", p.dtFl, "Fluid slowness"); P("PHISH", "V/V", f3(u.phiSh, 4), "Shale porosity used for PHIE");
+  P("ARA", "", p.a, "Archie a"); P("ARM", "", p.m, "Archie m"); P("ARN", "", p.n, "Archie n"); P("RW", "OHMM", p.rw, p.rwTemp ? `Rw at ${p.rwT} degC (Arps-corrected to formation T)` : "Rw at formation temperature");
+  P("VSMTH", "", p.useDts ? "DTS where present, else " + p.vsMethod : p.vsMethod, "Vs source (gc = Greenberg-Castagna brine, mudrock = Castagna)");
+  out.push("~OTHER INFORMATION", " Vp = 304800/DT(us/ft) m/s. Estimated Vs is brine-saturated; no fluid substitution applied.", ` QC: out-of-range nulled=${p.nullRange}, despike=${p.despike}, flat-line nulled=${p.nullFlat}, bad-hole RHOB nulled=${p.nullHole}.`);
+  out.push("~A" + "DEPT".padStart(10) + cols.map((c) => c.mnem.padStart(12)).join(""));
+  for (let i = i0; i <= i1; i++) { let s = norm.depth[i].toFixed(4).padStart(12); for (const c of cols) s += " " + (isF(c.arr[i]) ? c.arr[i].toFixed(c.dec) : NUL).padStart(11); out.push(s); }
+  return out.join("\r\n") + "\r\n";
+}
+async function saveText(text, name) {
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: "LAS file", accept: { "text/plain": [".las"] } }] });
+      const w = await h.createWritable(); await w.write(text); await w.close(); return `Saved “${h.name}” to the folder you chose.`;
+    } catch (e) { if (e.name === "AbortError") return "Save cancelled."; }
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" })), a = document.createElement("a");
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return `Downloaded “${name}” to your browser's download folder (this browser has no folder picker).`;
+}
+
+/* ------------------------- synthetic demo ------------------------- */
+function makeDemo() {
+  let seed = 12345; const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
+  const g = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  const N = 1600, step = 0.25, top = 2000, rows = [];
+  for (let i = 0; i < N; i++) {
+    let vsh = 0.85, phi = 0.15, hc = "", sw = 1;
+    if (i >= 200 && i < 420) { vsh = 0.12; phi = 0.24; if (i < 320) hc = "o"; }
+    else if (i >= 600 && i < 760) { vsh = 0.25; phi = 0.17; }
+    else if (i >= 900 && i < 1000) { vsh = 0.05; phi = 0.08; }
+    else if (i >= 1150 && i < 1400) { vsh = 0.15; phi = 0.2; if (i < 1250) hc = "g"; }
+    if (hc) sw = 0.25;
+    const rhoHC = hc === "g" ? 0.25 : 0.8, hi = hc === "g" ? 0.4 : 0.95, dtHC = hc === "g" ? 260 : 200;
+    const rhoMa = 2.65 * (1 - vsh) + 2.72 * vsh, rhof = sw * 1.05 + (1 - sw) * rhoHC;
+    let rhob = rhoMa * (1 - phi) + rhof * phi + 0.01 * g();
+    let nphi = phi * (sw + (1 - sw) * hi) + 0.25 * vsh - 0.02 + 0.006 * g();
+    let dt = (1 - phi) * (55.5 * (1 - vsh) + 75 * vsh) + phi * (sw * 189 + (1 - sw) * dtHC) + 0.6 * g();
+    let dts = dt * (1.7 + 0.5 * vsh) + 0.8 * g(), gr = 25 + 100 * vsh + 3 * g();
+    let rt = vsh > 0.5 ? 2.5 * (1 + 0.2 * g()) : (0.05 / (phi * phi * sw * sw)) * Math.exp(0.1 * g());
+    let cali = 8.5 + 0.08 * g(), drho = 0.01 * g(); const pef = 2.2 + 0.4 * vsh + 0.05 * g();
+    if (i >= 500 && i < 520) { cali = 12.5 + 0.2 * g(); rhob -= 0.35; drho = 0.28; }
+    if (i === 250) rhob = 4.2; if (i === 700) gr = 380; if (i === 950) nphi += 0.35;
+    if (i >= 1050 && i < 1076) dt = 85;
+    const nul = (v, bad) => (bad ? -999.25 : v);
+    const nb = (i >= 120 && i < 123) || (i >= 1300 && i < 1310);
+    rows.push([top + i * step, gr, cali, 8.5, rhob, drho, nul(nphi, nb), pef, dt, dts, rt].map((v, k) => (k === 0 ? v.toFixed(2) : v.toFixed(4))).join("  "));
+  }
+  return `~VERSION INFORMATION
+ VERS.   2.0 : CWLS LOG ASCII STANDARD - VERSION 2.0
+ WRAP.   NO  : ONE LINE PER DEPTH STEP
+~WELL INFORMATION
+ STRT.M     2000.00 : START DEPTH
+ STOP.M     2399.75 : STOP DEPTH
+ STEP.M        0.25 : STEP
+ NULL.   -999.25     : NULL VALUE
+ COMP.   DEMO COMPANY : COMPANY
+ WELL.   DEMO-1      : WELL
+ FLD .   SYNTHETIC   : FIELD
+~CURVE INFORMATION
+ DEPT.M         : DEPTH
+ GR  .GAPI      : GAMMA RAY
+ CALI.IN        : CALIPER
+ BS  .IN        : BIT SIZE
+ RHOB.G/CC      : BULK DENSITY
+ DRHO.G/CC      : DENSITY CORRECTION
+ NPHI.V/V       : NEUTRON POROSITY
+ PEF .B/E       : PHOTOELECTRIC
+ DTC .US/FT     : COMPRESSIONAL SLOWNESS
+ DTS .US/FT     : SHEAR SLOWNESS
+ ILD .OHMM      : DEEP RESISTIVITY
+~A
+${rows.join("\n")}
+`;
+}
+
+/* ------------------------- small UI parts ------------------------- */
+const Field = ({ label, value, onChange, width = 76, step, placeholder, title }) => (
+  <label title={title}>{label}<input type="number" step={step} value={value} placeholder={placeholder} style={{ width }} onChange={(e) => onChange(e.target.value)} /></label>
+);
+const Sel = ({ label, value, onChange, options }) => (
+  <label>{label}<select value={value} onChange={(e) => onChange(e.target.value)}>{options.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select></label>
+);
+const Chk = ({ label, v, on, title }) => (<label className="chk" title={title}><input type="checkbox" checked={!!v} onChange={(e) => on(e.target.checked)} />{label}</label>);
+
+function Hist({ sorted, g0, g1 }) {
+  const W = 330, H = 120, m = 16;
+  if (!sorted.length) return null;
+  const lo = sorted[0], hi = pctS(sorted, 99.5), nb = 40, cnt = new Array(nb).fill(0), span = hi - lo || 1;
+  for (const v of sorted) { if (v > hi) break; cnt[Math.min(nb - 1, Math.floor(((v - lo) / span) * nb))]++; }
+  const mx = Math.max(...cnt, 1), sx = (v) => m + clamp((v - lo) / span, 0, 1) * (W - 2 * m), bw = (W - 2 * m) / nb;
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ maxWidth: 420 }}>
+      {cnt.map((c, i) => <rect key={i} x={m + i * bw} y={H - 22 - (c / mx) * (H - 36)} width={bw - 1} height={(c / mx) * (H - 36)} fill="#9ca3af" />)}
+      <line x1={sx(g0)} x2={sx(g0)} y1={4} y2={H - 22} stroke="#d4a017" strokeWidth="2" /><text x={sx(g0) + 3} y={14} fontSize="10" fill="#d4a017">clean {f3(g0, 1)}</text>
+      <line x1={sx(g1)} x2={sx(g1)} y1={4} y2={H - 22} stroke="#2e9e5b" strokeWidth="2" /><text x={sx(g1) - 3} y={26} fontSize="10" fill="#2e9e5b" textAnchor="end">shale {f3(g1, 1)}</text>
+      <text className="tick" x={m} y={H - 8}>{f3(lo, 0)}</text><text className="tick" x={W - m} y={H - 8} textAnchor="end">{f3(hi, 0)} GAPI</text>
+    </svg>
+  );
+}
+
+function LogPlot({ depth, tracks, flagAgg, d0, d1, H = 640 }) {
+  const i0 = lowerBound(depth, d0), i1 = Math.min(depth.length - 1, lowerBound(depth, d1)), stride = Math.max(1, Math.floor((i1 - i0 + 1) / (H * 1.2)));
+  const y = (d) => ((d - d0) / (d1 - d0)) * H, st = niceStep((d1 - d0) / 8), ticks = [];
+  for (let k = Math.ceil(d0 / st); k <= Math.floor(d1 / st); k++) ticks.push(k * st);
+  const sc = (v) => String(+v.toPrecision(3));
+  return (
+    <div className="logs">
+      {tracks.map((t) => {
+        const W = t.type === "depth" ? 58 : 150;
+        return (
+          <div key={t.title} className="trk">
+            <div className="trkhead" style={{ width: W }}>
+              <b>{t.title}</b>
+              {t.type === "flags" && FLAG_DEFS.map((f) => <div key={f.bit} style={{ color: f.color }}>{f.ch} {f.name}</div>)}
+              {t.curves && t.curves.map((c) => <div key={c.name} style={{ color: c.color }}>{c.name} {sc(c.min)}–{sc(c.max)}</div>)}
+            </div>
+            <svg width={W} height={H} style={{ borderLeft: "1px solid var(--axis)", borderRight: "1px solid var(--axis)" }}>
+              {ticks.map((tk) => (<g key={tk}><line className="grid" x1={0} x2={W} y1={y(tk)} y2={y(tk)} />{t.type === "depth" && <text className="tick" x={W - 4} y={y(tk) + 3} textAnchor="end">{+tk.toFixed(2)}</text>}</g>))}
+              {t.type !== "depth" && [1, 2, 3].map((k) => <line key={k} className="grid" x1={(W * k) / 4} x2={(W * k) / 4} y1={0} y2={H} />)}
+              {t.type === "flags" && FLAG_DEFS.map((f, ci) => {
+                const rects = []; let a = -1;
+                for (let i = i0; i <= i1 + 1; i++) {
+                  const on = i <= i1 && (flagAgg[i] & f.bit);
+                  if (on && a < 0) a = i;
+                  if (!on && a >= 0) { rects.push(<rect key={a} x={ci * 30 + 2} y={y(depth[a])} width={26} height={Math.max(1.5, y(depth[i - 1]) - y(depth[a]) + 1.5)} fill={f.color} />); a = -1; }
+                }
+                return <g key={f.bit}>{rects}</g>;
+              })}
+              {t.curves && t.curves.map((c) => {
+                const xs = (v) => { const u = c.log ? (Math.log10(Math.max(v, 1e-9)) - Math.log10(c.min)) / (Math.log10(c.max) - Math.log10(c.min)) : (v - c.min) / (c.max - c.min); return clamp(u, 0, 1) * W; };
+                let d = "", pen = false;
+                for (let i = i0; i <= i1; i += stride) { const v = c.data[i]; if (!isF(v)) { pen = false; continue; } d += (pen ? "L" : "M") + xs(v).toFixed(1) + " " + y(depth[i]).toFixed(1); pen = true; }
+                return <path key={c.name} d={d} fill="none" stroke={c.color} strokeWidth="1.3" strokeDasharray={c.dash ? "4 3" : undefined} />;
+              })}
+            </svg>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ------------------------- App ------------------------- */
+function App() {
+  const [p, setP] = useState(loadParams);
+  const [las, setLas] = useState(null);
+  const [fname, setFname] = useState("");
+  const [map, setMap] = useState({});
+  const [tab, setTab] = useState("load");
+  const [err, setErr] = useState("");
+  const [view, setView] = useState({ top: 0, win: 100 });
+  const [ex, setEx] = useState({ VSH: true, PHIT: true, PHIE: true, SW: true, VP: true, VS: true, RHO: true, IN: false, QC: false, vUnit: "M/S", trim: true, name: "output_petrophysics.las" });
+  const [msg, setMsg] = useState("");
+  const [preview, setPreview] = useState("");
+  const setPar = (patch) => setP((q) => ({ ...q, ...patch }));
+  useEffect(() => { try { localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {} }, [p]);
+
+  const loadText = (text, name) => {
+    try {
+      const L = parseLAS(text);
+      setLas(L); setMap(autoMap(L.curves)); setFname(name); setErr(""); setMsg(""); setPreview("");
+      const well = (L.well.WELL && L.well.WELL.value) || name.replace(/\.[^.]+$/, "");
+      setEx((e) => ({ ...e, name: `${well}_QC_petro.las`.replace(/[^\w.\-]+/g, "_") }));
+    } catch (e) { setErr(e.message); }
+  };
+  const readFile = async (f) => loadText(await f.text(), f.name);
+
+  const norm = useMemo(() => (las ? normalise(las, map) : null), [las, map]);
+  const qcKey = JSON.stringify(QC_KEYS.map((k) => p[k]));
+  const qc = useMemo(() => (norm ? runQC(norm, p) : null), [norm, qcKey]);
+  const res = useMemo(() => (qc ? interpret(qc.clean, norm.depthM, p) : null), [qc, p]);
+  const curveStats = useMemo(() => (las ? las.curves.map((c) => summary(c.data)) : []), [las]);
+  const grSorted = useMemo(() => (qc && qc.clean.GR ? sortedFinite(qc.clean.GR) : []), [qc]);
+  useEffect(() => { if (norm) { const d = norm.depth, r = d[d.length - 1] - d[0]; setView({ top: d[0], win: Math.min(r, norm.isFt ? 330 : 100) }); } }, [las]);
+
+  const doPreview = () => { try { const t = buildLAS(las, norm, qc, res, p, ex, fname); setPreview(t.split("\r\n").slice(0, 60).join("\n")); setMsg(""); } catch (e) { setMsg("⚠ " + e.message); } };
+  const doSave = async () => {
+    let text; try { text = buildLAS(las, norm, qc, res, p, ex, fname); } catch (e) { setMsg("⚠ " + e.message); return; }
+    try { setMsg(await saveText(text, /\.las$/i.test(ex.name) ? ex.name : ex.name + ".las")); } catch (e) { setMsg("⚠ Export failed: " + e.message); }
+  };
+  const csvQC = () => {
+    const h = "curve,mnemonic,valid,null_pct,out_of_range,spikes,flat,bad_hole,gap_filled,min,mean,max";
+    const t = [h, ...qc.report.map((r) => [r.key, r.mnem, r.n, r.nullPct.toFixed(2), r.nRange, r.nSpike, r.nFlat, r.nHole, r.filled, r.st.min, r.st.mean, r.st.max].join(","))].join("\n");
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([t], { type: "text/csv" })); a.download = "qc_report.csv"; a.click();
+  };
+
+  const TABS = [["load", "1 · Load & map"], ["qc", "2 · QC"], ["par", "3 · Parameters"], ["plot", "4 · Logs"], ["exp", "5 · Export LAS 2.0"]];
+  const need = <section className="card"><p>Load a LAS file first (tab 1).</p></section>;
+
+  /* ---------- plots tab content ---------- */
+  const plots = () => {
+    if (!qc || !res) return need;
+    const dmin = norm.depth[0], dmax = norm.depth[norm.n - 1], d0 = view.top, d1 = Math.min(dmax, view.top + view.win), c = qc.clean;
+    const stp = norm.step || 0.1;
+    const rtS = sortedFinite(c.RT || []); let rlo = 0.2, rhi = 2000;
+    if (rtS.length) { rlo = Math.pow(10, Math.floor(Math.log10(Math.max(pctS(rtS, 1), 0.01)))); rhi = Math.pow(10, Math.ceil(Math.log10(pctS(rtS, 99)))); if (rhi / rlo < 1000) rhi = rlo * 1000; }
+    const vS = sortedFinite([...res.VP, ...res.VS]); let vlo = 1000, vhi = 6000;
+    if (vS.length) { vlo = Math.floor(pctS(vS, 1) / 250) * 250; vhi = Math.max(vlo + 500, Math.ceil(pctS(vS, 99) / 250) * 250); }
+    const grMax = Math.max(150, Math.ceil((pctS(grSorted, 99) || 150) / 50) * 50);
+    const tracks = [
+      { type: "depth", title: `Depth (${norm.dU})` },
+      { title: "GR / Vsh", curves: [c.GR && { name: "GR", data: c.GR, color: "#2e9e5b", min: 0, max: grMax }, { name: "VSH", data: res.VSH, color: "#8b5a2b", min: 0, max: 1, dash: true }].filter(Boolean) },
+      { title: "Resistivity", curves: [c.RT && { name: "RT", data: c.RT, color: "#dc2626", min: rlo, max: rhi, log: true }].filter(Boolean) },
+      { title: "RHOB / NPHI", curves: [c.RHOB && { name: "RHOB", data: c.RHOB, color: "#dc2626", min: 1.95, max: 2.95 }, c.NPHI && { name: "NPHI", data: c.NPHI, color: "#2563eb", min: 0.45, max: -0.15, dash: true }].filter(Boolean) },
+      { title: "Porosity / Sw", curves: [{ name: "PHIT", data: res.PHIT, color: "#9ca3af", min: 0.45, max: 0 }, { name: "PHIE", data: res.PHIE, color: "#7c3aed", min: 0.45, max: 0 }, { name: "SW", data: res.SW, color: "#2563eb", min: 1, max: 0, dash: true }] },
+      { title: "Vp / Vs (m/s)", curves: [{ name: "VP", data: res.VP, color: "#2563eb", min: vlo, max: vhi }, { name: "VS", data: res.VS, color: "#dc2626", min: vlo, max: vhi }] },
+      { title: "Rho (g/cc)", curves: [{ name: "RHO", data: res.RHO, color: "#0d9488", min: 1.8, max: 2.9 }] },
+      { type: "flags", title: "QC flags" },
+    ];
+    return (
+      <section className="card">
+        <h2>Logs <span className="muted">(post-QC curves and computed outputs)</span></h2>
+        <div className="row wrap">
+          <label>Top: <b>{f3(d0, 1)}</b><input type="range" min={dmin} max={Math.max(dmin, dmax - view.win)} step={stp} value={view.top} onChange={(e) => setView((v) => ({ ...v, top: +e.target.value }))} style={{ width: 260 }} /></label>
+          <label>Window: <b>{f3(view.win, 0)} {norm.dU}</b><input type="range" min={Math.min(stp * 20, dmax - dmin)} max={dmax - dmin} step={stp} value={view.win} onChange={(e) => setView((v) => ({ ...v, win: +e.target.value }))} style={{ width: 200 }} /></label>
+        </div>
+        <div className="scroll"><LogPlot depth={norm.depth} tracks={tracks} flagAgg={qc.agg} d0={d0} d1={d1} /></div>
+      </section>
+    );
+  };
+
+  return (
+    <div className="las">
+      <style>{CSS}</style>
+      <header><div><h1>LAS QC & petrophysics workbench</h1><p className="sub">Wireline LAS → QC → Vshale, porosity, Archie Sw, Vp, Vs, Rho → LAS 2.0</p></div>
+        <span className="chip">{las ? `${fname} · ${norm ? norm.n : 0} samples` : "no file loaded"}</span></header>
+      <nav>{TABS.map(([k, t]) => <button key={k} className={tab === k ? "tab on" : "tab"} onClick={() => setTab(k)}>{t}</button>)}</nav>
+
+      {/* ================= LOAD ================= */}
+      {tab === "load" && (<>
+        <section className="card">
+          <h2>Load LAS file</h2>
+          <div className="drop" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) readFile(f); }}>
+            <input type="file" accept=".las,.LAS,.txt" onChange={(e) => e.target.files[0] && readFile(e.target.files[0])} />
+            <span className="muted">or drop a .las file here</span>
+            <button className="ghost" onClick={() => loadText(makeDemo(), "DEMO-1_synthetic.las")}>Load synthetic demo</button>
+          </div>
+          {err && <div className="warn">⚠ {err}</div>}
+          {las && <p className="muted small">LAS {las.version} · wrap {las.wrap ? "YES" : "NO"} · well <b>{(las.well.WELL && las.well.WELL.value) || "?"}</b> · {las.curves.length} curves · depth {f3(norm.depth[0], 1)}–{f3(norm.depth[norm.n - 1], 1)} {norm.dU} · step {f3(norm.step, 4)}</p>}
+          {las && las.warnings.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
+        </section>
+        {las && (<>
+          <section className="card">
+            <h2>Curve roles <span className="muted">(auto-detected from mnemonics – correct if needed)</span></h2>
+            <div className="rolegrid">
+              {ROLES.map((r) => (
+                <label key={r.k}>{r.label}
+                  <select value={map[r.k] != null ? map[r.k] : -1} onChange={(e) => setMap((m) => { const v = +e.target.value, n = { ...m }; if (v < 1) delete n[r.k]; else n[r.k] = v; return n; })}>
+                    <option value={-1}>— none —</option>
+                    {las.curves.map((c, i) => i > 0 && <option key={i} value={i}>{c.mnem} ({c.unit || "?"})</option>)}
+                  </select>
+                </label>))}
+            </div>
+            {norm.notes.map((n) => <div key={n} className="note">ℹ {n}</div>)}
+          </section>
+          <section className="card">
+            <h2>Curves in file</h2>
+            <div className="scroll"><table className="tbl"><thead><tr><th>#</th><th>Mnemonic</th><th>Unit</th><th>Description</th><th>Valid</th><th>Null %</th><th>Min</th><th>Max</th></tr></thead>
+              <tbody>{las.curves.map((c, i) => { const s = curveStats[i] || { n: 0 }; return (
+                <tr key={i}><td>{i}</td><td className="nm">{c.mnem}</td><td className="nm">{c.unit}</td><td className="nm">{c.descr}</td><td>{s.n}</td><td>{f3((100 * (c.data.length - s.n)) / c.data.length, 1)}</td><td>{f3(s.min)}</td><td>{f3(s.max)}</td></tr>); })}</tbody></table></div>
+          </section>
+        </>)}
+      </>)}
+
+      {/* ================= QC ================= */}
+      {tab === "qc" && (!qc ? need : (<>
+        <section className="card">
+          <h2>QC settings <span className="muted">(live – results update as you change them)</span></h2>
+          <div className="row wrap">
+            <Chk label="Null out-of-range values" v={p.nullRange} on={(v) => setPar({ nullRange: v })} title="Physical limits per curve type" />
+            <Chk label="Despike (replace with window median)" v={p.despike} on={(v) => setPar({ despike: v })} />
+            <Field label="Spike half-window (samples)" value={p.spikeHalf} onChange={(v) => setPar({ spikeHalf: v })} width={60} />
+            <Field label="Spike threshold (× MAD)" value={p.spikeSig} onChange={(v) => setPar({ spikeSig: v })} width={60} />
+          </div>
+          <div className="row wrap">
+            <Chk label="Null flat-lines" v={p.nullFlat} on={(v) => setPar({ nullFlat: v })} />
+            <Field label="Min flat run (samples)" value={p.flatN} onChange={(v) => setPar({ flatN: v })} width={60} />
+            <Field label="Fill gaps ≤ (samples, 0 = off)" value={p.fillGap} onChange={(v) => setPar({ fillGap: v })} width={60} />
+          </div>
+          <div className="row wrap">
+            <Field label="Bit size (in) if no BS curve" value={p.bitSize} onChange={(v) => setPar({ bitSize: v })} width={70} placeholder="e.g. 8.5" />
+            <Field label="Washout if CALI − BS > (in)" value={p.washout} onChange={(v) => setPar({ washout: v })} width={60} />
+            <Field label="|DRHO| limit (g/cc)" value={p.drhoMax} onChange={(v) => setPar({ drhoMax: v })} width={60} />
+            <Chk label="Null RHOB / PEF in bad hole" v={p.nullHole} on={(v) => setPar({ nullHole: v })} />
+          </div>
+        </section>
+        <section className="card">
+          <h2>QC report</h2>
+          <div className="scroll"><table className="tbl"><thead><tr><th>Curve</th><th>Valid</th><th>Null %</th><th>Out of range</th><th>Spikes</th><th>Flat</th><th>Bad hole</th><th>Gap-filled</th><th>Min</th><th>Mean</th><th>Max</th></tr></thead>
+            <tbody>{qc.report.map((r) => (
+              <tr key={r.key}><td className="nm">{r.key} <span className="muted">({r.mnem})</span></td><td>{r.n}</td><td className={r.nullPct > 20 ? "bad" : ""}>{f3(r.nullPct, 1)}</td>
+                <td className={r.nRange ? "bad" : ""}>{r.nRange}</td><td className={r.nSpike ? "bad" : ""}>{r.nSpike}</td><td className={r.nFlat ? "bad" : ""}>{r.nFlat}</td><td className={r.nHole ? "bad" : ""}>{r.nHole || "–"}</td><td>{r.filled}</td>
+                <td>{f3(r.st.min)}</td><td>{f3(r.st.mean)}</td><td>{f3(r.st.max)}</td></tr>))}</tbody></table></div>
+          <p className="muted small">Cleaned statistics shown. Washout samples: {qc.nHole} · |DRHO| exceedances: {qc.nDrho}. Depth: step {f3(norm.step, 4)} {norm.dU}, {norm.irregular} irregular step(s), {norm.removed} bad-depth sample(s) removed.</p>
+          {!norm.curves.GR && <div className="warn">⚠ No GR mapped.</div>}{!norm.curves.RT && <div className="warn">⚠ No deep resistivity mapped – no Sw.</div>}
+          {!norm.curves.RHOB && !norm.curves.DT && <div className="warn">⚠ Neither RHOB nor DT mapped.</div>}
+          {norm.curves.RHOB && !norm.curves.CALI && <div className="warn">⚠ No caliper – washout cannot be tested; density quality relies on DRHO only.</div>}
+          <div className="row"><button className="ghost" onClick={csvQC}>Download QC report (CSV)</button></div>
+        </section>
+      </>))}
+
+      {/* ================= PARAMETERS ================= */}
+      {tab === "par" && (!res ? need : (<>
+        <section className="card">
+          <h2>Vshale (from GR)</h2>
+          <div className="row wrap">
+            <Sel label="Method" value={p.vshMethod} onChange={(v) => setPar({ vshMethod: v })} options={Object.entries(VSH_LABEL)} />
+            <Field label="GR clean (blank = P5)" value={p.grClean} onChange={(v) => setPar({ grClean: v })} placeholder={f3(res.used.g0, 1)} />
+            <Field label="GR shale (blank = P95)" value={p.grShale} onChange={(v) => setPar({ grShale: v })} placeholder={f3(res.used.g1, 1)} />
+          </div>
+          <Hist sorted={grSorted} g0={res.used.g0} g1={res.used.g1} />
+        </section>
+        <section className="card">
+          <h2>Porosity</h2>
+          <div className="row wrap">
+            <Sel label="Matrix preset" value={p.lith} onChange={(v) => setPar({ lith: v, rhoMa: String(LITH[v].rho), dtMa: String(LITH[v].dt) })} options={[["SS", "Sandstone"], ["LS", "Limestone"], ["DOL", "Dolomite"]]} />
+            <Sel label="Total porosity from" value={p.phiMethod} onChange={(v) => setPar({ phiMethod: v })} options={Object.entries(PHI_LABEL)} />
+            <Field label="ρ matrix" value={p.rhoMa} onChange={(v) => setPar({ rhoMa: v })} step="0.01" /><Field label="ρ fluid" value={p.rhoFl} onChange={(v) => setPar({ rhoFl: v })} step="0.01" />
+            <Field label="Δt matrix (µs/ft)" value={p.dtMa} onChange={(v) => setPar({ dtMa: v })} /><Field label="Δt fluid (µs/ft)" value={p.dtFl} onChange={(v) => setPar({ dtFl: v })} />
+            <Field label="Compaction Cp" value={p.cp} onChange={(v) => setPar({ cp: v })} step="0.05" />
+          </div>
+          <div className="row wrap">
+            <Field label="Neutron shift (v/v)" value={p.nShift} onChange={(v) => setPar({ nShift: v })} step="0.01" title="Added to NPHI – use to move limestone-scale neutron to your matrix" />
+            <Field label="Max porosity" value={p.phiMax} onChange={(v) => setPar({ phiMax: v })} step="0.05" />
+            <Chk label="Shale-correct PHIE (PHIT − Vsh·φsh)" v={p.shaleCorr} on={(v) => setPar({ shaleCorr: v })} />
+            <Field label="φ shale (blank = auto)" value={p.phiSh} onChange={(v) => setPar({ phiSh: v })} step="0.01" placeholder={f3(res.used.phiSh, 3)} />
+          </div>
+        </section>
+        <section className="card">
+          <h2>Archie water saturation <span className="muted">Sw = (a·Rw / (φᵐ·Rt))^(1/n)</span></h2>
+          <div className="row wrap">
+            <Field label="a" value={p.a} onChange={(v) => setPar({ a: v })} step="0.1" width={60} /><Field label="m" value={p.m} onChange={(v) => setPar({ m: v })} step="0.1" width={60} /><Field label="n" value={p.n} onChange={(v) => setPar({ n: v })} step="0.1" width={60} />
+            <Field label="Rw (Ω·m)" value={p.rw} onChange={(v) => setPar({ rw: v })} step="0.005" />
+            <Chk label="Rw is at a reference temp – correct to formation T (Arps)" v={p.rwTemp} on={(v) => setPar({ rwTemp: v })} />
+            {p.rwTemp && <><Field label="Rw ref T (°C)" value={p.rwT} onChange={(v) => setPar({ rwT: v })} width={60} /><Field label="Surface T (°C)" value={p.tSurf} onChange={(v) => setPar({ tSurf: v })} width={60} /><Field label="Gradient (°C/km)" value={p.tGrad} onChange={(v) => setPar({ tGrad: v })} width={60} /></>}
+          </div>
+          <div className="row wrap">
+            <Chk label="Set Sw = 1 where Vsh >" v={p.shaleOverride} on={(v) => setPar({ shaleOverride: v })} title="Archie is a clean-sand equation" />
+            <Field label="" value={p.shaleCut} onChange={(v) => setPar({ shaleCut: v })} step="0.05" width={60} />
+          </div>
+          <p className="muted small">Rw used: {f3(res.used.rwTop, 4)} at top → {f3(res.used.rwBase, 4)} at base. Depth is used as TVD for temperature.</p>
+        </section>
+        <section className="card">
+          <h2>Vp, Vs, Rho</h2>
+          <div className="row wrap">
+            <Chk label="Use measured DTS where available" v={p.useDts} on={(v) => setPar({ useDts: v })} />
+            <Sel label="Vs estimate when DTS missing" value={p.vsMethod} onChange={(v) => setPar({ vsMethod: v })} options={[["gc", "Greenberg-Castagna (lith + Vsh mix)"], ["mudrock", "Castagna mudrock line"]]} />
+            <Chk label="Fill missing RHOB with Gardner (from Vp)" v={p.gardner} on={(v) => setPar({ gardner: v })} />
+          </div>
+          <p className="muted small">Vs samples: {res.meas} measured, {res.est} estimated (brine-saturated relations). Rho samples from Gardner: {res.gard}. Vp/Vs outside 1.3–3.5: {res.bad}.</p>
+        </section>
+        <section className="card">
+          <h2>Output summary</h2>
+          {res.warn.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
+          <div className="scroll"><table className="tbl"><thead><tr><th>Curve</th><th>Valid</th><th>Min</th><th>P5</th><th>Mean</th><th>P95</th><th>Max</th></tr></thead>
+            <tbody>{["VSH", "PHIT", "PHIE", "SW", "VP", "VS", "RHO"].map((k) => { const s = summary(res[k]); return (
+              <tr key={k}><td className="nm">{k}</td><td>{s.n}</td><td>{f3(s.min)}</td><td>{f3(s.p5)}</td><td>{f3(s.mean)}</td><td>{f3(s.p95)}</td><td>{f3(s.max)}</td></tr>); })}</tbody></table></div>
+        </section>
+      </>))}
+
+      {tab === "plot" && plots()}
+
+      {/* ================= EXPORT ================= */}
+      {tab === "exp" && (!res ? need : (
+        <section className="card">
+          <h2>Export LAS 2.0</h2>
+          <div className="row wrap">
+            {[["VSH", "Vshale"], ["PHIT", "PHIT"], ["PHIE", "PHIE"], ["SW", "Sw (Archie)"], ["VP", "Vp"], ["VS", "Vs"], ["RHO", "Rho"], ["IN", "+ QC'd input curves"], ["QC", "+ QC flag curve"]].map(([k, t]) => <Chk key={k} label={t} v={ex[k]} on={(v) => setEx((e) => ({ ...e, [k]: v }))} />)}
+          </div>
+          <div className="row wrap">
+            <Sel label="Velocity unit" value={ex.vUnit} onChange={(v) => setEx((e) => ({ ...e, vUnit: v }))} options={[["M/S", "m/s"], ["KM/S", "km/s"], ["F/S", "ft/s"]]} />
+            <Chk label="Trim leading / trailing null rows" v={ex.trim} on={(v) => setEx((e) => ({ ...e, trim: v }))} />
+            <label>File name<input type="text" value={ex.name} onChange={(e) => setEx((x) => ({ ...x, name: e.target.value }))} style={{ width: 280 }} /></label>
+          </div>
+          <div className="row">
+            <button onClick={doSave}>Save As… (choose folder)</button>
+            <button className="ghost" onClick={doPreview}>Preview file</button>
+            <span className="small">{msg}</span>
+          </div>
+          <p className="muted small">The Save As dialog (Chrome / Edge) lets you pick any folder. Browsers cannot write to a typed path; Firefox / Safari save to Downloads. Output: DEPT first, NULL = −999.25, depth in {norm.dU}, parameters recorded in ~PARAMETER.</p>
+          {preview && <pre className="pre">{preview}</pre>}
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/* ------------------------- styles ------------------------- */
+const CSS = `
+.las{--page:#f4f5f7;--fg:#1f2328;--muted:#6b7280;--card:#fff;--line:#d9dde3;--grid:#e8ebef;--axis:#8b93a0;--inp:#fff;--accent:#2563eb;
+  font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--fg);background:var(--page);padding:16px;max-width:1300px;margin:0 auto;font-size:14px}
+@media (prefers-color-scheme: dark){.las{--page:#0f1218;--fg:#e6e8eb;--muted:#9aa3af;--card:#1b1f27;--line:#2d333d;--grid:#2a2f38;--axis:#6b7380;--inp:#11141a}}
+.las header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:10px}
+.las h1{font-size:20px;margin:0}.las h2{font-size:15px;margin:0 0 10px}.las .sub{margin:2px 0 0;color:var(--muted)}
+.las nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.las .tab{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer;font-size:13px}
+.las .tab.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.las .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.las .chip{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:12px;padding:3px 10px;white-space:nowrap}
+.las .row{display:flex;gap:14px;align-items:flex-end;margin:10px 0}.las .wrap{flex-wrap:wrap}
+.las label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--muted)}
+.las label.chk{flex-direction:row;align-items:center;gap:6px;color:var(--fg);font-size:13px}
+.las input[type=number],.las input[type=text],.las select{background:var(--inp);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 7px;font-size:13px}
+.las .rolegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+.las .drop{border:2px dashed var(--line);border-radius:10px;padding:14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.las .tbl{border-collapse:collapse;width:100%}.las .tbl th,.las .tbl td{padding:4px 8px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+.las .tbl th{color:var(--muted);font-weight:600;font-size:12px}.las .tbl td.nm,.las .tbl th:first-child{text-align:left}
+.las button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font-size:13px}
+.las button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+.las .scroll{overflow-x:auto}.las .muted{color:var(--muted);font-weight:400}.las .small{font-size:12px}
+.las .warn{color:#b45309;font-size:13px;margin-top:6px}.las .note{color:var(--muted);font-size:12px;margin-top:4px}.las .bad{color:#dc2626;font-weight:700}
+.las .pre{background:var(--inp);border:1px solid var(--line);border-radius:6px;padding:10px;overflow:auto;max-height:420px;font-size:12px}
+.las .logs{display:flex;align-items:flex-start;min-width:max-content}
+.las .trk{display:flex;flex-direction:column}.las .trkhead{font-size:11px;min-height:64px;padding:2px 3px;box-sizing:border-box}
+.las svg .grid{stroke:var(--grid);stroke-width:1}.las svg .tick{fill:var(--muted);font-size:10px}
+`;
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
